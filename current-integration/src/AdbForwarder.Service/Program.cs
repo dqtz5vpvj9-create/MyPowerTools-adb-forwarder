@@ -40,7 +40,8 @@ Console.CancelKeyPress += (_, eventArgs) =>
     eventArgs.Cancel = true;
     cancellation.Cancel();
 };
-AppDomain.CurrentDomain.ProcessExit += (_, _) => cancellation.Cancel();
+void OnProcessExit(object? sender, EventArgs args) => cancellation.Cancel();
+AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
 var module = new AdbForwarderModule();
 var initialized = await module.InitializeAsync(
@@ -99,7 +100,11 @@ try
         var delay = string.IsNullOrWhiteSpace(heartbeatFile)
             ? Timeout.InfiniteTimeSpan
             : TimeSpan.FromSeconds(60);
-        await Task.Delay(delay, cancellation.Token);
+        var heartbeatDelay = Task.Delay(delay, cancellation.Token);
+        var completed = await Task.WhenAny(workerTask, pipeTask, heartbeatDelay);
+        await completed;
+        if (completed != heartbeatDelay && !cancellation.IsCancellationRequested)
+            throw new InvalidOperationException("ADB maintenance or control listener exited unexpectedly.");
     }
 }
 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -107,6 +112,7 @@ catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
 }
 finally
 {
+    AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
     cancellation.Cancel();
     try { await Task.WhenAll(workerTask, pipeTask); } catch (OperationCanceledException) { }
     await module.DisposeAsync(CancellationToken.None);
@@ -143,7 +149,9 @@ static async Task ServePipeAsync(
             await server.WaitForConnectionAsync(cancellationToken);
             while (server.IsConnected && !cancellationToken.IsCancellationRequested)
             {
-                using var request = await ReadFramedMessageAsync(server, cancellationToken);
+                using var frameDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                frameDeadline.CancelAfter(TimeSpan.FromSeconds(5));
+                using var request = await ReadFramedMessageAsync(server, frameDeadline.Token);
                 if (request is null) break;
                 var response = await HandleRequestAsync(
                     module,
@@ -152,7 +160,9 @@ static async Task ServePipeAsync(
                     settingsRevision,
                     request.RootElement,
                     cancellationToken);
-                await WriteFramedMessageAsync(server, response, cancellationToken);
+                using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                writeDeadline.CancelAfter(TimeSpan.FromSeconds(5));
+                await WriteFramedMessageAsync(server, response, writeDeadline.Token);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -245,7 +255,7 @@ static async Task<SettingsSnapshotDocument> UpdateSettingsAsync(
         cancellationToken);
     await WriteSettingsAsync(settingsPath, updated.Values, cancellationToken);
     settingsRevision.Commit(nextRevision);
-    _ = worker.RefreshAsync(CancellationToken.None);
+    worker.SettingsChanged();
     return updated with { Revision = nextRevision };
 }
 

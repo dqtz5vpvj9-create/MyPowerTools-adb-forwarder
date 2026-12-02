@@ -123,10 +123,10 @@ public sealed class AdbForwarderProcessRunner : IAdbForwarderProcessRunner
                 return FailedToStart(startedAt.Elapsed, "进程未能启动。");
             }
 
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(request.Timeout);
+            var outputTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var errorTask = process.StandardError.ReadToEndAsync(timeout.Token);
             try
             {
                 // Writing can block indefinitely when the child does not read stdin.
@@ -139,6 +139,7 @@ public sealed class AdbForwarderProcessRunner : IAdbForwarderProcessRunner
                 }
 
                 await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                await Task.WhenAll(outputTask, errorTask).WaitAsync(timeout.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {

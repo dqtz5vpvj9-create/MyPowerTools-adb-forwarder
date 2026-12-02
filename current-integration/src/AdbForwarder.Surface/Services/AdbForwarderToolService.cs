@@ -40,12 +40,10 @@ public sealed class AdbForwarderToolService
             _forwarding = new AdbForwardingWorkflowService(adbPath: _workflowAdbPath);
         }
 
-        var serviceStateTask = LoadServiceStateAsync(refreshService, cancellationToken);
-        await serviceStateTask.ConfigureAwait(false);
+        var serviceState = await LoadServiceStateAsync(refreshService, cancellationToken).ConfigureAwait(false);
 
         var moduleSettings = settingsJson;
-        var serviceState = serviceStateTask.Result;
-        var workflowDevices = serviceState is null
+        var workflowDevices = serviceState?.DetectedDevices is null
             ? await ScanWorkflowDevicesAsync(cancellationToken).ConfigureAwait(false)
             : BuildServiceDevices(serviceState);
         var currentRules = serviceState?.PortProxyRules
@@ -92,26 +90,12 @@ public sealed class AdbForwarderToolService
     private static IReadOnlyList<AdbForwarderDevice> BuildServiceDevices(
         AdbForwarderServiceSnapshot state)
     {
-        var devices = state.ForwardDevices.Select(device => new AdbForwarderDevice(
-            device.DeviceId,
-            device.Status switch
-            {
-                "online" => "device",
-                "offline" => "offline",
-                _ => "disconnected"
-            },
-            "USB ADB 设备",
-            "",
-            ""));
-        var wifi = state.WifiDevices.Select(device => new AdbForwarderDevice(
-            $"{device.Host}:{device.Port}",
-            string.Equals(device.Status, "reachable", StringComparison.OrdinalIgnoreCase)
-                ? "device"
-                : "offline",
-            device.Name,
-            "",
-            ""));
-        return devices.Concat(wifi).ToArray();
+        return state.DetectedDevices!.Select(device =>
+        {
+            var configured = state.WifiDevices.FirstOrDefault(wifi =>
+                string.Equals($"{wifi.Host}:{wifi.Port}", device.Key, StringComparison.OrdinalIgnoreCase));
+            return new AdbForwarderDevice(device.Key, device.Value, configured?.Name ?? "", "", "");
+        }).ToArray();
     }
 
     private async Task<AdbForwarderServiceSnapshot?> LoadServiceStateAsync(

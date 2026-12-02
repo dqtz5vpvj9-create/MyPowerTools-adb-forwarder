@@ -114,7 +114,8 @@ public sealed record AdbForwarderServiceSnapshot(
     IReadOnlyList<AdbForwarderServiceDevice> ForwardDevices,
     IReadOnlyList<AdbForwarderServiceWifiDevice> WifiDevices,
     IReadOnlyList<AdbForwarderServicePortProxy> PortProxyRules,
-    IReadOnlyList<string> RecentActivity);
+    IReadOnlyList<string> RecentActivity,
+    IReadOnlyDictionary<string, string>? DetectedDevices = null);
 
 public sealed record AdbForwarderServiceDevice(
     string DeviceId,

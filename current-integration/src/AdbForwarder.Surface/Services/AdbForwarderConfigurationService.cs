@@ -46,7 +46,7 @@ public sealed class AdbForwarderConfigurationService
 
             var internalPort = entry.Port + 15000;
             var proxyReady = portProxyRules.Any(rule =>
-                rule.ListenPort == entry.Port &&
+                rule.ListenAddress == "0.0.0.0" && rule.ListenPort == entry.Port &&
                 rule.ConnectPort == internalPort &&
                 string.Equals(rule.ConnectAddress, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
             return new AdbConfiguredForwardDevice(

@@ -8,6 +8,16 @@ if (args is ["--fixture-child", var mode, var pidPath])
 {
     // The only actual subprocess is another copy of this harness. It has no
     // network, device, service, shell, credential or application side effects.
+    if (mode == "leave-pipes-open")
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true };
+        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+        foreach (var argument in new[] { "--fixture-child", "block", pidPath })
+            start.ArgumentList.Add(argument);
+        using var child = Process.Start(start);
+        return 0;
+    }
     await File.WriteAllTextAsync(pidPath, Environment.ProcessId.ToString());
     if (mode == "echo")
     {
@@ -23,6 +33,9 @@ if (args is ["--fixture-child", var mode, var pidPath])
 
 var cases = new (string Name, Func<Task> Run)[]
 {
+    ("inherited stdout does not extend a surface deadline", () => InheritedOutput(false)),
+    ("inherited stdout does not extend a maintenance deadline", () => InheritedOutput(true)),
+    ("service cancellation stops the owned subprocess", CancelServiceProcess),
     ("blocked stdin is covered by the process timeout", TimeoutBlockedInput),
     ("canceling blocked stdin kills the owned child", CancelBlockedInput),
     ("pre-canceled request never starts a child", PreCanceledInput),
@@ -38,6 +51,8 @@ var cases = new (string Name, Func<Task> Run)[]
     ("removed devices do not reuse stale cadence when readded", RemoveAndReadd),
     ("changing adb executable invalidates device maintenance cache", AdbPathChanges),
     ("USB recovery attempts use the same per-device interval", RecoveryInterval),
+    ("visible device transitions invalidate cached wifi state", DeviceTransition),
+    ("failed ADB connect is reported even when TCP is reachable", FailedConnect),
     ("canceled maintenance is not cached as a completed attempt", CanceledMaintenance),
     ("next delay honors earlier device deadlines and global cap", NextDelay),
     ("wall clock changes do not change elapsed device cadence", MonotonicInterval),
@@ -116,6 +131,43 @@ static async Task TimeoutAfterInput()
     }
     finally { child.Kill(); await Observe(task); }
 }
+static async Task InheritedOutput(bool service)
+{
+    using var child = new ChildFixture();
+    var request = child.Request("leave-pipes-open", TimeSpan.FromSeconds(2));
+    try
+    {
+        if (service)
+        {
+            var result = await AdbMaintenanceWorker.RunAsync(request.FileName, request.Arguments, request.Timeout,
+                CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(6));
+            Check(result.ExitCode == -1, "Maintenance returned before the pipe deadline.");
+        }
+        else
+        {
+            var result = await new AdbForwarderProcessRunner().RunAsync(request).WaitAsync(TimeSpan.FromSeconds(6));
+            Check(result.TimedOut, "Surface failed to enforce its pipe deadline.");
+        }
+    }
+    finally { child.Kill(); }
+}
+
+static async Task CancelServiceProcess()
+{
+    using var child = new ChildFixture();
+    using var cancellation = new CancellationTokenSource();
+    var request = child.Request("block", TimeSpan.FromSeconds(30));
+    var task = AdbMaintenanceWorker.RunAsync(request.FileName, request.Arguments, request.Timeout, cancellation.Token);
+    try
+    {
+        await child.WaitForStart();
+        cancellation.Cancel();
+        await ExpectCanceled(task);
+        Check(!child.IsAlive(), "Service cancellation left its child running.");
+    }
+    finally { child.Kill(); await Observe(task); }
+}
+
 static async Task CancelExitWait()
 {
     using var child = new ChildFixture();
@@ -254,6 +306,26 @@ static async Task RecoveryInterval()
     Check(first.WifiDevices.Single().Status == "recovering" && second.WifiDevices.Single().Status == "recovering", "USB recovery state changed.");
     Check(fixture.Commands.Count(call => call.Arguments.Contains("tcpip")) == 1, "Non-due tick repeated the USB recovery command.");
 }
+static async Task DeviceTransition()
+{
+    using var fixture = new MaintenanceFixture();
+    fixture.Configure(new Wifi("phone", "phone", 3600));
+    fixture.DeviceList += "phone:5555 device model:Fixture\nUNCONFIGURED device model:Fixture\n";
+    var initial = await fixture.Scheduled();
+    Check(initial.DetectedDevices?.GetValueOrDefault("UNCONFIGURED") == "device", "Service hid newly attached hardware.");
+    fixture.DeviceList = "";
+    await fixture.Scheduled();
+    Check(fixture.Probes.Count == 2, "ADB transport loss reused the online cache.");
+}
+
+static async Task FailedConnect()
+{
+    using var fixture = new MaintenanceFixture { ConnectOutput = "failed to connect to phone" };
+    fixture.Configure(new Wifi("phone", "phone", 3600));
+    var state = await fixture.Scheduled();
+    Check(state.WifiDevices.Single().Status == "error", "Failed connect reported as healthy.");
+}
+
 static async Task CanceledMaintenance()
 {
     using var fixture = new MaintenanceFixture();
@@ -374,6 +446,8 @@ sealed class MaintenanceFixture : IDisposable
     public ManualClock Clock { get; } = new();
     public List<string> Probes { get; } = [];
     public List<CommandCall> Commands { get; } = [];
+    public string DeviceList { get; set; } = "List of devices attached\nUSB1 device model:Fixture\nUSB2 device model:Fixture\n";
+    public string ConnectOutput { get; set; } = "";
     public bool Reachable { get; set; } = true;
     public Func<string, CancellationToken, Task<bool>>? OnProbe { get; set; }
     public AdbMaintenanceWorker Worker { get; }
@@ -390,7 +464,7 @@ sealed class MaintenanceFixture : IDisposable
     {
         token.ThrowIfCancellationRequested();
         Commands.Add(new(executable, arguments.ToArray()));
-        return Task.FromResult(new AdbMaintenanceWorker.ProcessResult(0, arguments[0] == "devices" ? "List of devices attached\nUSB1 device model:Fixture\nUSB2 device model:Fixture\n" : "", ""));
+        return Task.FromResult(new AdbMaintenanceWorker.ProcessResult(0, arguments[0] switch { "devices" => DeviceList, "connect" => ConnectOutput, _ => "" }, ""));
     }
     private Task<bool> Probe(string host, int port, TimeSpan timeout, CancellationToken token)
     {

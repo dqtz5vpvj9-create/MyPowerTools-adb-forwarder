@@ -34,11 +34,13 @@ public sealed partial class AdbForwarderViewModel
 
     private async Task PreflightForwardAsync()
     {
-        if (SelectedForwardDevice is null)
+        if (IsForwardBusy || SelectedForwardDevice is null)
         {
             return;
         }
 
+        using var operation = new CancellationTokenSource();
+        _forwardCancellation = operation;
         IsForwardBusy = true;
         ForwardActionMessage = "正在运行只读预检…";
         try
@@ -46,7 +48,7 @@ public sealed partial class AdbForwarderViewModel
             _preflight = await _forwarding.PreflightAsync(
                 BuildForwardRequest(),
                 BrokerAvailable,
-                CancellationToken.None).ConfigureAwait(true);
+                operation.Token).ConfigureAwait(true);
             ReplacePreflightChecks(_preflight.Checks);
             ForwardActionMessage = _preflight.Summary;
             OnPropertyChanged(nameof(PreflightSummary));
@@ -59,22 +61,23 @@ public sealed partial class AdbForwarderViewModel
         }
         finally
         {
+            _forwardCancellation = null;
             IsForwardBusy = false;
         }
     }
 
     private async Task RunForwardAsync(bool retry)
     {
-        if (SelectedForwardDevice is null)
+        if (IsForwardBusy || SelectedForwardDevice is null)
         {
             return;
         }
 
-        _forwardCancellation?.Dispose();
-        _forwardCancellation = new CancellationTokenSource();
         _forwardHasRun = true;
         _forwardSucceeded = false;
         _forwardCleaned = false;
+        using var operation = new CancellationTokenSource();
+        _forwardCancellation = operation;
         IsForwardBusy = true;
         _canRetryForward = false;
         _approvalRequired = false;
@@ -93,7 +96,7 @@ public sealed partial class AdbForwarderViewModel
                 retry ? _cleanupState : null,
                 _forwardBroker,
                 OnForwardEventAsync,
-                _forwardCancellation.Token).ConfigureAwait(true);
+                operation.Token).ConfigureAwait(true);
             _cleanupState = result.CleanupState;
             _forwardSucceeded = result.Success;
             _canRetryForward = !result.Success;
@@ -116,6 +119,7 @@ public sealed partial class AdbForwarderViewModel
         }
         finally
         {
+            _forwardCancellation = null;
             IsForwardBusy = false;
         }
     }
@@ -129,13 +133,13 @@ public sealed partial class AdbForwarderViewModel
 
     private async Task CleanupForwardAsync()
     {
-        if (SelectedForwardDevice is null || !_cleanupState.HasWork)
+        if (IsForwardBusy || SelectedForwardDevice is null || !_cleanupState.HasWork)
         {
             return;
         }
 
-        _forwardCancellation?.Dispose();
-        _forwardCancellation = new CancellationTokenSource();
+        using var operation = new CancellationTokenSource();
+        _forwardCancellation = operation;
         IsForwardBusy = true;
         _forwardHasRun = true;
         ForwardActionMessage = "正在清理本次工作流创建的资源…";
@@ -147,7 +151,7 @@ public sealed partial class AdbForwarderViewModel
                 _cleanupState,
                 _forwardBroker,
                 OnForwardEventAsync,
-                _forwardCancellation.Token).ConfigureAwait(true);
+                operation.Token).ConfigureAwait(true);
             _cleanupState = result.CleanupState;
             _forwardSucceeded = false;
             _forwardCleaned = result.Success;
@@ -169,6 +173,7 @@ public sealed partial class AdbForwarderViewModel
         }
         finally
         {
+            _forwardCancellation = null;
             IsForwardBusy = false;
         }
     }
@@ -282,6 +287,5 @@ public sealed partial class AdbForwarderViewModel
     public void Dispose()
     {
         _forwardCancellation?.Cancel();
-        _forwardCancellation?.Dispose();
     }
 }

@@ -542,22 +542,25 @@ public sealed class AdbForwarderModule : IMptModule
 
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var process = Process.Start(psi);
             if (process is null)
             {
                 return ToolResult.Failed(fileName, -1, "Process could not be started.");
             }
 
-            var stdoutTask = process.StandardOutput.ReadToEndAsync();
-            var stderrTask = process.StandardError.ReadToEndAsync();
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+            var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
             try
             {
                 await process.WaitForExitAsync(timeoutCts.Token);
+                await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(timeoutCts.Token);
             }
             catch (OperationCanceledException)
             {
                 var exited = await TerminateProcessTreeAsync(process).ConfigureAwait(false);
-                var reason = cancellationToken.IsCancellationRequested ? "was canceled" : $"timed out after {timeout.TotalSeconds:n0}s";
+                cancellationToken.ThrowIfCancellationRequested();
+                var reason = $"timed out after {timeout.TotalSeconds:n0}s";
                 return ToolResult.Failed(
                     fileName,
                     -1,
@@ -573,7 +576,7 @@ public sealed class AdbForwarderModule : IMptModule
         {
             return ToolResult.Missing(fileName, $"{fileName} executable was not found on PATH.");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
             return ToolResult.Failed(fileName, -1, MptLogRedactor.Redact(ex.Message));
         }

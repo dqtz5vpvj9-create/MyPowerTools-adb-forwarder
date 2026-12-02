@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using AdbForwarder.MyPowerTools;
 
 namespace AdbForwarder.Service;
@@ -23,6 +24,10 @@ internal sealed class AdbMaintenanceWorker
     private readonly TimeProvider _timeProvider;
     private readonly Func<string, IReadOnlyList<string>, TimeSpan, CancellationToken, Task<ProcessResult>> _runProcessAsync;
     private readonly Func<string, int, TimeSpan, CancellationToken, Task<bool>> _canConnectAsync;
+    private readonly Channel<bool> _settingsChanges = Channel.CreateBounded<bool>(
+        new BoundedChannelOptions(1) { SingleReader = true, FullMode = BoundedChannelFullMode.DropWrite });
+    internal void SettingsChanged() => _settingsChanges.Writer.TryWrite(true);
+
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _logGate = new(1, 1);
     private readonly object _stateGate = new();
@@ -76,18 +81,22 @@ internal sealed class AdbMaintenanceWorker
                     string.IsNullOrWhiteSpace(configuration.WakeupPadDeviceId))
                 {
                     await _refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    try { _wifiRefreshes.Clear(); }
-                    finally { _refreshGate.Release(); }
-                    // Nothing to maintain: do not launch adb (or start its server)
-                    // every five seconds. Explicit UI refreshes still call RefreshAsync.
-                    SetState(Snapshot with
+                    try
                     {
-                        UpdatedAt = DateTimeOffset.UtcNow,
-                        Health = configuration.Error.Length == 0 ? "idle" : "degraded",
-                        Summary = configuration.Error.Length == 0
-                            ? "未配置自动维护设备，后台待机。可在页面手动扫描设备。"
-                            : configuration.Error
-                    });
+                        _wifiRefreshes.Clear();
+                        // Nothing to maintain: do not launch adb (or start its server)
+                        // every five seconds. Explicit UI refreshes still call RefreshAsync.
+                        SetState(Snapshot with
+                        {
+                            UpdatedAt = DateTimeOffset.UtcNow,
+                            ForwardDevices = [], WifiDevices = [], WakeupPadDeviceId = "", DetectedDevices = null,
+                            Health = configuration.Error.Length == 0 ? "idle" : "degraded",
+                            Summary = configuration.Error.Length == 0
+                                ? "未配置自动维护设备，后台待机。可在页面手动扫描设备。"
+                                : configuration.Error
+                        });
+                    }
+                    finally { _refreshGate.Release(); }
                 }
                 else
                 {
@@ -117,7 +126,10 @@ internal sealed class AdbMaintenanceWorker
                 var delay = refreshed
                     ? await GetRefreshDelayAsync(cancellationToken).ConfigureAwait(false)
                     : _interval;
-                await Task.Delay(delay, _timeProvider, cancellationToken).ConfigureAwait(false);
+                using var due = new CancellationTokenSource(delay, _timeProvider);
+                using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, due.Token);
+                try { await _settingsChanges.Reader.ReadAsync(wait.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && due.IsCancellationRequested) { }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -185,7 +197,7 @@ internal sealed class AdbMaintenanceWorker
                 }
                 var internalPort = checked(entry.Port + 15000);
                 var proxyReady = rules.Any(rule =>
-                    rule.ListenPort == entry.Port &&
+                    rule.ListenAddress == "0.0.0.0" && rule.ListenPort == entry.Port &&
                     rule.ConnectPort == internalPort &&
                     string.Equals(rule.ConnectAddress, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
                 var forwardReady = false;
@@ -217,8 +229,11 @@ internal sealed class AdbMaintenanceWorker
             var wifiDevices = new List<AdbWifiDeviceState>();
             foreach (var entry in configuration.WifiDevices)
             {
+                var usbState = devices.GetValueOrDefault(entry.UsbSerial);
+                var networkState = devices.GetValueOrDefault($"{entry.Host}:{entry.Port}");
                 if (entry.Enabled && !forceWifiRefresh &&
                     _wifiRefreshes.TryGetValue(entry, out var previous) &&
+                    previous.UsbState == usbState && previous.NetworkState == networkState &&
                     _timeProvider.GetElapsedTime(previous.CompletedAt) < WifiInterval(entry))
                 {
                     wifiDevices.Add(previous.State);
@@ -231,7 +246,7 @@ internal sealed class AdbMaintenanceWorker
                 {
                     // Measure from completion with a monotonic clock. Canceled or
                     // failed attempts that throw never postpone the next retry.
-                    _wifiRefreshes[entry] = new WifiRefresh(_timeProvider.GetTimestamp(), wifiState);
+                    _wifiRefreshes[entry] = new WifiRefresh(_timeProvider.GetTimestamp(), wifiState, usbState, networkState);
                 }
             }
 
@@ -268,7 +283,7 @@ internal sealed class AdbMaintenanceWorker
                     rule.ListenPort,
                     rule.ConnectAddress,
                     rule.ConnectPort)).ToArray(),
-                ActivitySnapshot());
+                ActivitySnapshot(), devices);
             SetState(next);
             await PersistStateAsync(next, cancellationToken).ConfigureAwait(false);
             return next;
@@ -282,7 +297,7 @@ internal sealed class AdbMaintenanceWorker
     private static TimeSpan WifiInterval(AdbWifiConfiguration entry) =>
         TimeSpan.FromSeconds(Math.Clamp(entry.IntervalSeconds, 5, 86400));
 
-    private sealed record WifiRefresh(long CompletedAt, AdbWifiDeviceState State);
+    private sealed record WifiRefresh(long CompletedAt, AdbWifiDeviceState State, string? UsbState, string? NetworkState);
 
     private async Task<AdbWifiDeviceState> RefreshWifiAsync(
         string adbPath,
@@ -299,8 +314,13 @@ internal sealed class AdbMaintenanceWorker
             .ConfigureAwait(false);
         if (reachable)
         {
-            _ = await _runProcessAsync(adbPath, ["connect", $"{entry.Host}:{entry.Port}"], TimeSpan.FromSeconds(5), cancellationToken)
+            var connect = await _runProcessAsync(adbPath, ["connect", $"{entry.Host}:{entry.Port}"], TimeSpan.FromSeconds(5), cancellationToken)
                 .ConfigureAwait(false);
+            if (connect.ExitCode != 0 || connect.StandardOutput.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+                connect.StandardOutput.Contains("cannot connect", StringComparison.OrdinalIgnoreCase) ||
+                connect.StandardOutput.Contains("unable to connect", StringComparison.OrdinalIgnoreCase))
+                return new AdbWifiDeviceState(entry.Name, true, entry.UsbSerial, entry.Host, entry.Port, entry.IntervalSeconds,
+                    "error", Compact(connect.ErrorText));
             return new AdbWifiDeviceState(entry.Name, true, entry.UsbSerial, entry.Host, entry.Port, entry.IntervalSeconds, "reachable", "网络 ADB 可连接");
         }
 
@@ -376,7 +396,7 @@ internal sealed class AdbMaintenanceWorker
         File.Move(temporary, _statePath, overwrite: true);
     }
 
-    private static async Task<ProcessResult> RunAsync(
+    internal static async Task<ProcessResult> RunAsync(
         string executable,
         IReadOnlyList<string> arguments,
         TimeSpan timeout,
@@ -393,20 +413,23 @@ internal sealed class AdbMaintenanceWorker
         foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var process = Process.Start(startInfo);
             if (process is null) return ProcessResult.Unavailable($"无法启动 {executable}");
-            var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
             using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutSource.CancelAfter(timeout);
+            var stdout = process.StandardOutput.ReadToEndAsync(timeoutSource.Token);
+            var stderr = process.StandardError.ReadToEndAsync(timeoutSource.Token);
             try
             {
                 await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
+                await Task.WhenAll(stdout, stderr).WaitAsync(timeoutSource.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
-                return new ProcessResult(-1, await stdout.ConfigureAwait(false), $"{executable} 执行超时");
+                cancellationToken.ThrowIfCancellationRequested();
+                return new ProcessResult(-1, "", $"{executable} 执行超时");
             }
             return new ProcessResult(process.ExitCode, await stdout.ConfigureAwait(false), await stderr.ConfigureAwait(false));
         }
@@ -495,7 +518,8 @@ internal sealed record AdbServiceState(
     IReadOnlyList<AdbForwardDeviceState> ForwardDevices,
     IReadOnlyList<AdbWifiDeviceState> WifiDevices,
     IReadOnlyList<AdbPortProxyState> PortProxyRules,
-    IReadOnlyList<string> RecentActivity)
+    IReadOnlyList<string> RecentActivity,
+    IReadOnlyDictionary<string, string>? DetectedDevices = null)
 {
     public static AdbServiceState Starting(int pid, string configurationPath) =>
         new(pid, DateTimeOffset.UtcNow, "starting", "正在初始化 ADB 转发服务", "adb", configurationPath, "", [], [], [], []);

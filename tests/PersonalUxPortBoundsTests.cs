@@ -54,6 +54,22 @@ public sealed class AdbForwarderPortBoundsTests
         }
     }
 
+    [Theory]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("0.0.0.0", true)]
+    public async Task Public_forward_requires_the_configured_listener_scope(string address, bool ready)
+    {
+        var config = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(config, "[ForwardDevices]\nUSB=6000\n");
+            var state = await new AdbForwarderConfigurationService(config).LoadAsync(
+                [], [new(address, 6000, "127.0.0.1", 21000)], default);
+            Assert.Equal(ready, Assert.Single(state.ForwardDevices).PortProxyReady);
+        }
+        finally { File.Delete(config); }
+    }
+
     [Fact]
     public void Wifi_port_keeps_the_full_tcp_range()
     {
