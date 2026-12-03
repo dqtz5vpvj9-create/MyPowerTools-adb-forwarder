@@ -114,6 +114,7 @@ internal sealed class AdbForwarderServicePipeClient
 {
     private const string UnitId = "adb-forwarder.service";
     private const string DefaultPipeName = "adb-forwarder.core";
+    private static readonly TimeSpan PipeConnectTimeout = TimeSpan.FromMilliseconds(2500);
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private readonly IServiceUnitClient _units;
 
@@ -163,34 +164,77 @@ internal sealed class AdbForwarderServicePipeClient
 
     private async Task<JsonDocument> SendAsync(object request, CancellationToken cancellationToken)
     {
-        var unit = await EnsureRunningAsync(cancellationToken);
-        var readiness = unit.Readiness;
-        var readinessAddress = readiness?.Address;
-        var pipeName = string.Equals(readiness?.Kind, "pipe", StringComparison.OrdinalIgnoreCase) &&
-                       !string.IsNullOrWhiteSpace(readinessAddress)
-            ? readinessAddress
-            : DefaultPipeName;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var unit = await EnsureRunningAsync(timeout.Token).WaitAsync(timeout.Token);
+        var pipeName = ResolvePipeName(unit);
+        try
+        {
+            return await SendOnceAsync(pipeName, request, timeout.Token, cancellationToken);
+        }
+        catch (Exception ex) when (
+            !cancellationToken.IsCancellationRequested &&
+            ex is IOException or EndOfStreamException or TimeoutException)
+        {
+            // Restart once if AdbForwarder.Service died with a stale Active state or crashed mid-call.
+            unit = await _units.RestartAsync(UnitId, timeout.Token).AsTask().WaitAsync(timeout.Token);
+            if (unit.State is not ServiceUnitState.Active and not ServiceUnitState.Degraded)
+            {
+                throw new InvalidOperationException(unit.LastError ?? "ADB Forwarder Service failed to restart.");
+            }
+
+            pipeName = ResolvePipeName(unit);
+            return await SendOnceAsync(pipeName, request, timeout.Token, cancellationToken);
+        }
+    }
+
+    private static string ResolvePipeName(ServiceUnitSnapshot unit)
+    {
+        var readiness = unit.Readiness;
+        var readinessAddress = readiness?.Address;
+        return string.Equals(readiness?.Kind, "pipe", StringComparison.OrdinalIgnoreCase) &&
+               !string.IsNullOrWhiteSpace(readinessAddress)
+            ? readinessAddress
+            : DefaultPipeName;
+    }
+
+    private static async Task<JsonDocument> SendOnceAsync(
+        string pipeName,
+        object request,
+        CancellationToken deadlineToken,
+        CancellationToken callerToken)
+    {
         await using var pipe = new NamedPipeClientStream(
             ".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-        await pipe.ConnectAsync(timeout.Token);
+
+        using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(deadlineToken))
+        {
+            connectCts.CancelAfter(PipeConnectTimeout);
+            try
+            {
+                await pipe.ConnectAsync(connectCts.Token);
+            }
+            catch (OperationCanceledException) when (!callerToken.IsCancellationRequested && !deadlineToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Timed out connecting to ADB Forwarder pipe '{pipeName}'.");
+            }
+        }
 
         var payload = JsonSerializer.SerializeToUtf8Bytes(request);
         var header = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
-        await pipe.WriteAsync(header, timeout.Token);
-        await pipe.WriteAsync(payload, timeout.Token);
-        await pipe.FlushAsync(timeout.Token);
+        await pipe.WriteAsync(header, deadlineToken);
+        await pipe.WriteAsync(payload, deadlineToken);
+        await pipe.FlushAsync(deadlineToken);
 
-        await ReadExactlyAsync(pipe, header, timeout.Token);
+        await ReadExactlyAsync(pipe, header, deadlineToken);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (length <= 0 || length > 4 * 1024 * 1024)
         {
             throw new InvalidDataException($"ADB Forwarder Service returned invalid message length {length}.");
         }
         var responsePayload = new byte[length];
-        await ReadExactlyAsync(pipe, responsePayload, timeout.Token);
+        await ReadExactlyAsync(pipe, responsePayload, deadlineToken);
         var response = JsonDocument.Parse(responsePayload);
         if (!response.RootElement.TryGetProperty("ok", out var ok) || !ok.GetBoolean())
         {
